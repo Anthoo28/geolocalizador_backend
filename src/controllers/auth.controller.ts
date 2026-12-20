@@ -2,6 +2,7 @@ import { Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
 import { obtenerClaveJWT } from '../config/jwt.js';
+import { ahoraEnSegundos, MENSAJE_PASSWORD, passwordValida } from '../helpers/password.js';
 import { responderError } from '../helpers/responder-error.js';
 import Usuario from '../models/usuario.js';
 import { obtenerPermisos } from '../services/permisos.js';
@@ -14,6 +15,9 @@ const datosDeSesion = async (usuario: InstanceType<typeof Usuario>) => ({
   rol: usuario.rol,
   permisos: await obtenerPermisos(usuario.rol),
 });
+
+const firmarToken = (usuario: InstanceType<typeof Usuario>): string =>
+  jwt.sign({ id: usuario._id, rol: usuario.rol }, obtenerClaveJWT(), { expiresIn: '8h' });
 
 export const login = async (req: Request, res: Response): Promise<void> => {
   try {
@@ -45,11 +49,7 @@ export const login = async (req: Request, res: Response): Promise<void> => {
     }
 
     // 4. Generar el JWT
-    const token = jwt.sign(
-      { id: usuario._id, rol: usuario.rol },
-      obtenerClaveJWT(),
-      { expiresIn: '8h' }
-    );
+    const token = firmarToken(usuario);
 
     res.json({
       mensaje: 'Inicio de sesión exitoso',
@@ -69,4 +69,35 @@ export const obtenerPerfil = async (req: Request, res: Response): Promise<void> 
     return;
   }
   res.json({ data: await datosDeSesion(usuario) });
+};
+
+// Cambio de la contraseña propia. Cierra las demás sesiones y devuelve un token nuevo para la actual.
+export const cambiarPassword = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { actual, nueva } = req.body ?? {};
+    const usuario = await Usuario.findById(req.usuario!.id);
+
+    if (!usuario || typeof actual !== 'string' || !bcrypt.compareSync(actual, usuario.password)) {
+      res.status(400).json({ mensaje: 'La contraseña actual no es correcta' });
+      return;
+    }
+
+    if (!passwordValida(nueva)) {
+      res.status(400).json({ mensaje: MENSAJE_PASSWORD });
+      return;
+    }
+
+    if (nueva === actual) {
+      res.status(400).json({ mensaje: 'La contraseña nueva debe ser distinta de la actual' });
+      return;
+    }
+
+    usuario.password = bcrypt.hashSync(nueva, 10);
+    usuario.sesionesDesde = ahoraEnSegundos();
+    await usuario.save();
+
+    res.json({ mensaje: 'Contraseña actualizada correctamente', token: firmarToken(usuario) });
+  } catch (error) {
+    responderError(res, error, 'Error al cambiar la contraseña');
+  }
 };

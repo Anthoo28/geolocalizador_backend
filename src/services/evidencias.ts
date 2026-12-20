@@ -4,6 +4,8 @@ import type { IEvidencia } from '../models/incidencia.js';
 // Las evidencias se guardan en MongoDB (GridFS): el disco de Render se borra en cada despliegue
 const bucket = () => new mongoose.mongo.GridFSBucket(mongoose.connection.db!, { bucketName: 'evidencias' });
 
+export const MAXIMO_ARCHIVOS = 5;
+
 const FIRMAS: { tipo: string; coincide: (b: Buffer) => boolean }[] = [
   { tipo: 'image/jpeg', coincide: (b) => b.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff])) },
   { tipo: 'image/png', coincide: (b) => b.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex')) },

@@ -1,8 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import multer from 'multer';
-import { detectarTipo } from '../services/evidencias.js';
+import { detectarTipo, MAXIMO_ARCHIVOS } from '../services/evidencias.js';
 
-const MAXIMO_ARCHIVOS = 5;
 const MAXIMO_MB = 5;
 
 const recibir = multer({

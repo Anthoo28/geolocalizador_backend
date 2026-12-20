@@ -1,4 +1,5 @@
 import express, { Express, NextFunction, Request, Response } from 'express';
+import type { Server as HttpServer } from 'http';
 import cors from 'cors';
 import mongoose from 'mongoose';
 import { obtenerClaveJWT } from './config/jwt.js';
@@ -28,6 +29,7 @@ class Server {
   constructor() {
     obtenerClaveJWT(); // Detiene el arranque si falta la clave
     this.app = express();
+    this.app.set('trust proxy', 1); // Render recibe las peticiones a través de un proxy
     this.port = Number(process.env.PORT) || 8080;
 
     this.conectarBaseDatos();
@@ -75,9 +77,9 @@ class Server {
     });
   }
 
-  start(): void {
+  start(): HttpServer {
     // '0.0.0.0' permite aceptar tráfico externo desde el proxy de Render
-    this.app.listen(this.port, '0.0.0.0', () => {
+    return this.app.listen(this.port, '0.0.0.0', () => {
       console.log(`Servidor corriendo en el puerto ${this.port}`);
     });
   }

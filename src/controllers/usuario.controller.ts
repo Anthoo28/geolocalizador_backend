@@ -1,13 +1,8 @@
 import { Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import Usuario from '../models/usuario.js';
+import { ahoraEnSegundos, MENSAJE_PASSWORD, passwordValida } from '../helpers/password.js';
 import { responderError } from '../helpers/responder-error.js';
-
-const LONGITUD_MINIMA_PASSWORD = 8;
-const MENSAJE_PASSWORD = `La contraseña debe tener al menos ${LONGITUD_MINIMA_PASSWORD} caracteres`;
-
-const passwordValida = (password: unknown): password is string =>
-  typeof password === 'string' && password.length >= LONGITUD_MINIMA_PASSWORD;
 
 // 1. Listar todos los usuarios (con búsqueda opcional por nombre o email)
 export const obtenerUsuarios = async (req: Request, res: Response): Promise<void> => {
@@ -133,12 +128,13 @@ export const actualizarUsuario = async (req: Request, res: Response): Promise<vo
         return;
       }
       datosActualizar.password = bcrypt.hashSync(password, 10);
+      datosActualizar.sesionesDesde = ahoraEnSegundos();
     }
 
     const usuarioActualizado = await Usuario.findByIdAndUpdate(
       id,
       { $set: datosActualizar },
-      { new: true, runValidators: true }
+      { returnDocument: 'after', runValidators: true }
     ).select('-password');
 
     if (!usuarioActualizado) {
@@ -171,7 +167,7 @@ export const cambiarEstadoUsuario = async (req: Request, res: Response): Promise
     const usuario = await Usuario.findByIdAndUpdate(
       id,
       { $set: { estado } },
-      { new: true }
+      { returnDocument: 'after' }
     ).select('-password');
 
     if (!usuario) {

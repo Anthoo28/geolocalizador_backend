@@ -5,7 +5,8 @@ import { leerFecha } from '../helpers/fechas.js';
 import { construirFiltro, FiltroInvalido } from '../helpers/filtro-incidencias.js';
 import { responderError } from '../helpers/responder-error.js';
 import Incidencia, { type IEvidencia } from '../models/incidencia.js';
-import { abrirEvidencia, eliminarEvidencias, guardarEvidencias } from '../services/evidencias.js';
+import Usuario from '../models/usuario.js';
+import { abrirEvidencia, eliminarEvidencias, guardarEvidencias, MAXIMO_ARCHIVOS } from '../services/evidencias.js';
 
 const TOLERANCIA_RELOJ_MS = 60 * 1000;
 const MENSAJE_DUPLICADA =
@@ -40,6 +41,9 @@ const errorDeUbicacion = (lat: number, lng: number): string | null => {
   if (!dentroDelCercado(lat, lng)) return 'La ubicación debe estar dentro del Cercado de Ica';
   return null;
 };
+
+// Las incidencias solo se asignan a operadores activos
+const RESPONSABLE = { rol: 'OPERADOR', estado: true } as const;
 
 const DETALLE = [
   { path: 'sector' },
@@ -241,7 +245,6 @@ const CAMPOS_EDITABLES = [
   'referencia',
   'sector',
   'comisaria',
-  'asignadoA',
 ] as const;
 
 export const actualizarIncidencia = async (req: Request, res: Response): Promise<void> => {
@@ -256,6 +259,18 @@ export const actualizarIncidencia = async (req: Request, res: Response): Promise
 
     for (const campo of CAMPOS_EDITABLES) {
       if (datos[campo] !== undefined) incidencia.set(campo, datos[campo]);
+    }
+
+    if (datos.asignadoA !== undefined) {
+      const asignado = datos.asignadoA || null;
+      // Si el responsable no cambia se respeta, aunque luego se le haya dado de baja
+      if (asignado && String(asignado) !== String(incidencia.asignadoA)) {
+        if (!(await Usuario.exists({ _id: asignado, ...RESPONSABLE }))) {
+          res.status(400).json({ mensaje: 'El responsable debe ser un operador activo' });
+          return;
+        }
+      }
+      incidencia.set('asignadoA', asignado);
     }
 
     if (datos.fechaHora !== undefined) {
@@ -319,5 +334,77 @@ export const obtenerEvidencia = async (req: Request, res: Response): Promise<voi
       .pipe(res);
   } catch (error) {
     responderError(res, error, 'Error al obtener la evidencia');
+  }
+};
+
+// 8. Operadores a los que se puede asignar una incidencia
+export const obtenerResponsables = async (_req: Request, res: Response): Promise<void> => {
+  try {
+    res.json({ data: await Usuario.find(RESPONSABLE).select('nombre apellido').sort({ nombre: 1, apellido: 1 }) });
+  } catch (error) {
+    responderError(res, error, 'Error al obtener los responsables');
+  }
+};
+
+// 9. Adjuntar evidencias a una incidencia ya registrada
+export const agregarEvidencias = async (req: Request, res: Response): Promise<void> => {
+  let nuevas: IEvidencia[] = [];
+  try {
+    const archivos = (req.files as Express.Multer.File[] | undefined) ?? [];
+    if (!archivos.length) {
+      res.status(400).json({ mensaje: 'No se adjuntó ningún archivo' });
+      return;
+    }
+
+    if (!(await Incidencia.exists({ _id: req.params.id }))) {
+      res.status(404).json({ mensaje: 'Incidencia no encontrada' });
+      return;
+    }
+
+    nuevas = await guardarEvidencias(archivos);
+
+    // El máximo se comprueba en la misma operación, por si dos personas adjuntan a la vez
+    const actualizada = await Incidencia.findOneAndUpdate(
+      {
+        _id: req.params.id,
+        $expr: { $lte: [{ $size: { $ifNull: ['$evidencias', []] } }, MAXIMO_ARCHIVOS - nuevas.length] },
+      },
+      { $push: { evidencias: { $each: nuevas } } },
+      { returnDocument: 'after' }
+    );
+
+    if (!actualizada) {
+      await eliminarEvidencias(nuevas);
+      res.status(400).json({ mensaje: `Cada incidencia admite como máximo ${MAXIMO_ARCHIVOS} evidencias` });
+      return;
+    }
+
+    res.status(201).json({ mensaje: 'Evidencias agregadas correctamente', data: actualizada.evidencias });
+  } catch (error) {
+    await eliminarEvidencias(nuevas);
+    responderError(res, error, 'Error al agregar las evidencias');
+  }
+};
+
+// 10. Quitar una evidencia
+export const quitarEvidencia = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const { id, archivo } = req.params;
+    const anterior = await Incidencia.findOneAndUpdate(
+      { _id: id, 'evidencias.archivo': archivo },
+      { $pull: { evidencias: { archivo } } },
+      { returnDocument: 'before' }
+    );
+    const evidencia = anterior?.evidencias.find((e) => String(e.archivo) === archivo);
+
+    if (!evidencia) {
+      res.status(404).json({ mensaje: 'Evidencia no encontrada' });
+      return;
+    }
+
+    await eliminarEvidencias([evidencia]);
+    res.json({ mensaje: 'Evidencia eliminada correctamente' });
+  } catch (error) {
+    responderError(res, error, 'Error al eliminar la evidencia');
   }
 };

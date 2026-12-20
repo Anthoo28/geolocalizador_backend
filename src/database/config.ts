@@ -11,7 +11,9 @@ const connectDB = async (): Promise<void> => {
       );
     }
 
-    await mongoose.connect(dbUri);
+    // MONGODB_DB permite usar otra base del mismo servidor (por ejemplo, la de desarrollo)
+    const dbName = process.env.MONGODB_DB;
+    await mongoose.connect(dbUri, dbName ? { dbName } : {});
     console.log('MongoDB connected');
   } catch (error) {
     console.error('Error connecting to MongoDB:', error);

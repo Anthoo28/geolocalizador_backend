@@ -13,7 +13,8 @@ const UsuarioSchema = new Schema({
     enum: ROLES, 
     default: 'OPERADOR' 
   },
-  estado: { type: Boolean, default: true }
+  estado: { type: Boolean, default: true },
+  sesionesDesde: { type: Date } // Las sesiones anteriores a esta fecha dejan de ser válidas
 }, { timestamps: true });
 
 export default model('Usuario', UsuarioSchema);
