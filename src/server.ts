@@ -1,6 +1,7 @@
-import express, { Express } from 'express';
+import express, { Express, NextFunction, Request, Response } from 'express';
 import cors from 'cors';
-import path from 'path';
+import mongoose from 'mongoose';
+import { obtenerClaveJWT } from './config/jwt.js';
 import conectarDB from './database/config.js';
 
 import incidenciaRoutes from './routes/incidencia.routes.js';
@@ -8,6 +9,8 @@ import catalogoRoutes from './routes/catalogo.routes.js';
 import dashboardRoutes from './routes/dashboard.routes.js';
 import authRoutes from './routes/auth.routes.js';
 import usuarioRoutes from './routes/usuario.routes.js';
+import rolRoutes from './routes/rol.routes.js';
+import reporteRoutes from './routes/reporte.routes.js';
 
 class Server {
   private app: Express;
@@ -17,16 +20,20 @@ class Server {
     catalogos: '/api/catalogos',
     dashboard: '/api/dashboard',
     auth: '/api/auth',
-    usuarios: '/api/usuarios'
+    usuarios: '/api/usuarios',
+    roles: '/api/roles',
+    reportes: '/api/reportes'
   };
 
   constructor() {
+    obtenerClaveJWT(); // Detiene el arranque si falta la clave
     this.app = express();
     this.port = Number(process.env.PORT) || 8080;
 
     this.conectarBaseDatos();
     this.middlewares();
     this.routes();
+    this.errores();
   }
 
   async conectarBaseDatos(): Promise<void> {
@@ -37,7 +44,6 @@ class Server {
     // Configuración limpia de CORS
     this.app.use(cors({ origin: '*' }));
     this.app.use(express.json());
-    this.app.use('/uploads', express.static(path.join(process.cwd(), 'public/uploads')));
   }
 
   routes(): void {
@@ -46,6 +52,27 @@ class Server {
     this.app.use(this.apiPaths.dashboard, dashboardRoutes);
     this.app.use(this.apiPaths.auth, authRoutes);
     this.app.use(this.apiPaths.usuarios, usuarioRoutes);
+    this.app.use(this.apiPaths.roles, rolRoutes);
+    this.app.use(this.apiPaths.reportes, reporteRoutes);
+
+    // Para monitorear la disponibilidad (RNF-10)
+    this.app.get('/api/salud', (_req, res) => {
+      const conectada = mongoose.connection.readyState === 1;
+      res.status(conectada ? 200 : 503).json({ estado: conectada ? 'ok' : 'sin conexión a la base de datos' });
+    });
+  }
+
+  errores(): void {
+    this.app.use((_req: Request, res: Response) => {
+      res.status(404).json({ mensaje: 'La ruta solicitada no existe' });
+    });
+
+    this.app.use((error: any, _req: Request, res: Response, next: NextFunction) => {
+      if (res.headersSent) return next(error);
+      const status = error?.status >= 400 && error?.status < 500 ? error.status : 500;
+      if (status === 500) console.error('Error no controlado', error);
+      res.status(status).json({ mensaje: status === 500 ? 'Error interno del servidor' : 'La solicitud no es válida' });
+    });
   }
 
   start(): void {

@@ -2,10 +2,12 @@ import { Schema, model, Document, Types } from 'mongoose';
 
 export const TIPOS_DELITO = [
   'ROBO',
+  'ASALTO',
   'HURTO',
   'ACCIDENTE_TRANSITO',
   'VIOLENCIA_FAMILIAR',
-  'DISTURBIOS',
+  'DISTURBIO',
+  'EMERGENCIA_MEDICA',
   'OTRO'
 ] as const;
 
@@ -29,6 +31,13 @@ export interface IHistorialEstado {
   comentario?: string;
 }
 
+export interface IEvidencia {
+  archivo: Types.ObjectId; // Id en GridFS
+  nombre: string;
+  tipo: string;
+  tamano: number;
+}
+
 export interface IIncidencia extends Document {
   codigo: string;
   titulo: string;
@@ -43,7 +52,8 @@ export interface IIncidencia extends Document {
   comisaria?: Types.ObjectId;
   registradoPor?: Types.ObjectId;
   asignadoA?: Types.ObjectId;
-  evidencias?: string[];
+  evidencias: IEvidencia[];
+  huella?: string;
   historialEstados: IHistorialEstado[];
   ubicacion: {
     type: 'Point';
@@ -124,18 +134,46 @@ const IncidenciaSchema = new Schema<IIncidencia>(
       type: Schema.Types.ObjectId,
       ref: 'Usuario',
     },
-    evidencias: [{
-      type: String,
-    }],
+    evidencias: [
+      {
+        _id: false,
+        archivo: { type: Schema.Types.ObjectId, required: true },
+        nombre: { type: String, required: true },
+        tipo: { type: String, required: true },
+        tamano: { type: Number, required: true },
+      },
+    ],
+    // Identifica el hecho (tipo + minuto + ubicación) para impedir registros duplicados
+    huella: { type: String, select: false },
     historialEstados: [HistorialEstadoSchema],
     ubicacion: {
       type: { type: String, enum: ['Point'], default: 'Point' },
       coordinates: { type: [Number], required: true },
     },
   },
-  { timestamps: true }
+  {
+    timestamps: true,
+    toJSON: {
+      // Dato interno: no se envía al cliente
+      transform: (_doc, json: Record<string, unknown>) => {
+        delete json.huella;
+        return json;
+      },
+    },
+  }
 );
 
+IncidenciaSchema.pre('validate', function () {
+  // Los registros anteriores a este control no tienen huella y se dejan como están
+  const editada = this.isModified('tipoDelito') || this.isModified('fechaHora') || this.isModified('ubicacion');
+  if (!editada || !this.fechaHora || !this.ubicacion?.coordinates?.length) return;
+  const [lng, lat] = this.ubicacion.coordinates;
+  const minuto = this.fechaHora.toISOString().slice(0, 16);
+  this.huella = `${this.tipoDelito}|${minuto}|${lat.toFixed(6)}|${lng.toFixed(6)}`;
+});
+
+// Índice único: también protege ante dos envíos simultáneos del mismo formulario
+IncidenciaSchema.index({ huella: 1 }, { unique: true, partialFilterExpression: { huella: { $type: 'string' } } });
 IncidenciaSchema.index({ ubicacion: '2dsphere' });
 IncidenciaSchema.index({ estado: 1, sector: 1, fechaHora: -1 });
 

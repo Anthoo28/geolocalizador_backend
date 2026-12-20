@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { validarJWT } from '../middlewares/auth.middleware.js';
-import { esAdmin } from '../middlewares/rol.middleware.js';
+import { requierePermiso } from '../middlewares/permiso.middleware.js';
 import {
   obtenerUsuarios,
   obtenerUsuarioPorId,
@@ -12,7 +12,7 @@ import {
 const router = Router();
 
 // Aplicar middlewares globales a todas las rutas de este módulo
-router.use(validarJWT, esAdmin);
+router.use(validarJWT, requierePermiso('usuarios.gestionar'));
 
 router.get('/', obtenerUsuarios);
 router.get('/:id', obtenerUsuarioPorId);

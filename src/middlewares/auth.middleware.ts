@@ -1,5 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
+import { obtenerClaveJWT } from '../config/jwt.js';
+import Usuario from '../models/usuario.js';
 
 interface IPayload {
   id: string;
@@ -8,7 +10,7 @@ interface IPayload {
   exp: number;
 }
 
-export const validarJWT = (req: Request, res: Response, next: NextFunction): void => {
+export const validarJWT = async (req: Request, res: Response, next: NextFunction): Promise<void> => {
   const token = req.header('Authorization')?.replace('Bearer ', '') || req.header('x-token');
 
   if (!token) {
@@ -16,17 +18,28 @@ export const validarJWT = (req: Request, res: Response, next: NextFunction): voi
     return;
   }
 
+  let payload: IPayload;
   try {
-    const secret = process.env.JWT_SECRET || 'secret_key_default';
-    const payload = jwt.verify(token, secret) as IPayload;
-
-    req.usuario = {
-      id: payload.id,
-      rol: payload.rol,
-    };
-
-    next();
+    payload = jwt.verify(token, obtenerClaveJWT()) as IPayload;
   } catch (error) {
     res.status(401).json({ mensaje: 'Token no válido o expirado' });
+    return;
   }
+
+  try {
+    // Se consulta la BD para que una baja o un cambio de rol se apliquen al instante,
+    // sin esperar a que expire el token
+    const usuario = await Usuario.findById(payload.id).select('rol estado');
+    if (!usuario || !usuario.estado) {
+      res.status(401).json({ mensaje: 'El usuario no existe o fue dado de baja' });
+      return;
+    }
+
+    req.usuario = { id: usuario.id, rol: usuario.rol };
+  } catch (error) {
+    res.status(500).json({ mensaje: 'Error al verificar la sesión' });
+    return;
+  }
+
+  next();
 };

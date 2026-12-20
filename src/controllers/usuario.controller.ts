@@ -1,6 +1,13 @@
 import { Request, Response } from 'express';
 import bcrypt from 'bcryptjs';
 import Usuario from '../models/usuario.js';
+import { responderError } from '../helpers/responder-error.js';
+
+const LONGITUD_MINIMA_PASSWORD = 8;
+const MENSAJE_PASSWORD = `La contraseña debe tener al menos ${LONGITUD_MINIMA_PASSWORD} caracteres`;
+
+const passwordValida = (password: unknown): password is string =>
+  typeof password === 'string' && password.length >= LONGITUD_MINIMA_PASSWORD;
 
 // 1. Listar todos los usuarios (con búsqueda opcional por nombre o email)
 export const obtenerUsuarios = async (req: Request, res: Response): Promise<void> => {
@@ -25,7 +32,7 @@ export const obtenerUsuarios = async (req: Request, res: Response): Promise<void
 
     res.json({ total: usuarios.length, data: usuarios });
   } catch (error) {
-    res.status(500).json({ mensaje: 'Error al obtener usuarios', error });
+    responderError(res, error, 'Error al obtener usuarios');
   }
 };
 
@@ -42,7 +49,7 @@ export const obtenerUsuarioPorId = async (req: Request, res: Response): Promise<
 
     res.json({ data: usuario });
   } catch (error) {
-    res.status(500).json({ mensaje: 'Error al obtener el usuario', error });
+    responderError(res, error, 'Error al obtener el usuario');
   }
 };
 
@@ -53,6 +60,11 @@ export const crearUsuario = async (req: Request, res: Response): Promise<void> =
 
     if (!nombre || !apellido || !email || !password) {
       res.status(400).json({ mensaje: 'Todos los campos obligatorios deben ser completados' });
+      return;
+    }
+
+    if (!passwordValida(password)) {
+      res.status(400).json({ mensaje: MENSAJE_PASSWORD });
       return;
     }
 
@@ -83,7 +95,7 @@ export const crearUsuario = async (req: Request, res: Response): Promise<void> =
 
     res.status(201).json({ mensaje: 'Usuario creado exitosamente', data: usuarioRespuesta });
   } catch (error) {
-    res.status(500).json({ mensaje: 'Error al crear el usuario', error });
+    responderError(res, error, 'Error al crear el usuario');
   }
 };
 
@@ -91,12 +103,36 @@ export const crearUsuario = async (req: Request, res: Response): Promise<void> =
 export const actualizarUsuario = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id } = req.params;
-    const { password, email, ...datosActualizar } = req.body;
+    const { nombre, apellido, email, password, rol } = req.body;
+
+    // Evita que un administrador se quite el acceso a sí mismo
+    if (id === req.usuario?.id && rol !== undefined && rol !== req.usuario?.rol) {
+      res.status(400).json({ mensaje: 'No puedes cambiar tu propio rol' });
+      return;
+    }
+
+    // El estado se cambia solo con PATCH /:id/estado
+    const datosActualizar: Record<string, any> = {};
+    if (nombre !== undefined) datosActualizar.nombre = nombre;
+    if (apellido !== undefined) datosActualizar.apellido = apellido;
+    if (rol !== undefined) datosActualizar.rol = rol;
+
+    if (email !== undefined) {
+      const existeEmail = await Usuario.findOne({ email, _id: { $ne: id } });
+      if (existeEmail) {
+        res.status(400).json({ mensaje: 'El correo electrónico ya está registrado' });
+        return;
+      }
+      datosActualizar.email = email;
+    }
 
     // Si se envía contraseña nueva, se hashea
     if (password) {
-      const salt = bcrypt.genSaltSync(10);
-      datosActualizar.password = bcrypt.hashSync(password, salt);
+      if (!passwordValida(password)) {
+        res.status(400).json({ mensaje: MENSAJE_PASSWORD });
+        return;
+      }
+      datosActualizar.password = bcrypt.hashSync(password, 10);
     }
 
     const usuarioActualizado = await Usuario.findByIdAndUpdate(
@@ -112,7 +148,7 @@ export const actualizarUsuario = async (req: Request, res: Response): Promise<vo
 
     res.json({ mensaje: 'Usuario actualizado correctamente', data: usuarioActualizado });
   } catch (error) {
-    res.status(500).json({ mensaje: 'Error al actualizar el usuario', error });
+    responderError(res, error, 'Error al actualizar el usuario');
   }
 };
 
@@ -124,6 +160,11 @@ export const cambiarEstadoUsuario = async (req: Request, res: Response): Promise
 
     if (typeof estado !== 'boolean') {
       res.status(400).json({ mensaje: 'El valor de estado debe ser un booleano (true/false)' });
+      return;
+    }
+
+    if (id === req.usuario?.id && !estado) {
+      res.status(400).json({ mensaje: 'No puedes darte de baja a ti mismo' });
       return;
     }
 
@@ -140,6 +181,6 @@ export const cambiarEstadoUsuario = async (req: Request, res: Response): Promise
 
     res.json({ mensaje: `Usuario ${estado ? 'activado' : 'desactivado'} correctamente`, data: usuario });
   } catch (error) {
-    res.status(500).json({ mensaje: 'Error al cambiar estado del usuario', error });
+    responderError(res, error, 'Error al cambiar estado del usuario');
   }
 };

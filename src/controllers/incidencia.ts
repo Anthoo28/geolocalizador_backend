@@ -1,113 +1,137 @@
 import { Request, Response } from 'express';
-import Incidencia from '../models/incidencia.js';
+import { Types } from 'mongoose';
+import { dentroDelCercado } from '../helpers/cobertura.js';
+import { leerFecha } from '../helpers/fechas.js';
+import { construirFiltro, FiltroInvalido } from '../helpers/filtro-incidencias.js';
+import { responderError } from '../helpers/responder-error.js';
+import Incidencia, { type IEvidencia } from '../models/incidencia.js';
+import { abrirEvidencia, eliminarEvidencias, guardarEvidencias } from '../services/evidencias.js';
 
-// Función auxiliar para generar un código de incidencia correlativo (ej: INC-2026-00001)
+const TOLERANCIA_RELOJ_MS = 60 * 1000;
+const MENSAJE_DUPLICADA =
+  'Ya existe una incidencia del mismo tipo, en la misma fecha, hora y ubicación';
+
+const esClaveDuplicada = (error: any, campo: string): boolean =>
+  error?.code === 11000 && !!error.keyPattern?.[campo];
+
+// Código correlativo por año (ej: INC-2026-00001)
 const generarCodigoIncidencia = async (): Promise<string> => {
-  const anioActual = new Date().getFullYear();
-  const total = await Incidencia.countDocuments();
-  const correlativo = String(total + 1).padStart(5, '0');
-  return `INC-${anioActual}-${correlativo}`;
+  const prefijo = `INC-${new Date().getFullYear()}-`;
+  const ultima = await Incidencia.findOne({ codigo: { $regex: `^${prefijo}\\d{5}$` } })
+    .sort({ codigo: -1 })
+    .select('codigo')
+    .lean();
+  const correlativo = ultima ? Number(ultima.codigo.slice(prefijo.length)) + 1 : 1;
+  return prefijo + String(correlativo).padStart(5, '0');
 };
 
-// 1. Registrar una nueva incidencia
+// Devuelve el mensaje de error, o null si la fecha es válida
+const errorDeFecha = (fecha: Date | null): string | null => {
+  if (!fecha) return 'La fecha y hora del incidente no son válidas';
+  if (fecha.getTime() > Date.now() + TOLERANCIA_RELOJ_MS) return 'La fecha y hora no pueden ser futuras';
+  return null;
+};
+
+const leerCoordenada = (valor: unknown): number =>
+  valor === '' || valor === null || valor === undefined ? NaN : Number(Number(valor).toFixed(6));
+
+const errorDeUbicacion = (lat: number, lng: number): string | null => {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return 'Debes seleccionar la ubicación en el mapa';
+  if (!dentroDelCercado(lat, lng)) return 'La ubicación debe estar dentro del Cercado de Ica';
+  return null;
+};
+
+const DETALLE = [
+  { path: 'sector' },
+  { path: 'comisaria' },
+  { path: 'registradoPor', select: 'nombre apellido email' },
+  { path: 'asignadoA', select: 'nombre apellido email' },
+  { path: 'historialEstados.usuario', select: 'nombre apellido' },
+];
+
+// 1. Registrar una nueva incidencia (JSON o multipart con evidencias)
 export const crearIncidencia = async (req: Request, res: Response): Promise<void> => {
+  let evidencias: IEvidencia[] = [];
   try {
-    const {
-      codigo,
-      titulo,
-      tipoDelito,
-      descripcion,
-      prioridad,
-      estado = 'REGISTRADA',
-      fechaHora,
-      direccion,
-      referencia,
-      sector,
-      comisaria,
-      asignadoA,
-      evidencias = [],
-      latitud,
-      longitud,
-    } = req.body;
+    const datos = req.body ?? {};
+    const { titulo, tipoDelito, descripcion, prioridad, estado = 'REGISTRADA' } = datos;
 
-    if (latitud === undefined || longitud === undefined) {
-      res.status(400).json({ mensaje: 'Las coordenadas (latitud y longitud) son obligatorias' });
+    if (!String(titulo ?? '').trim() || !tipoDelito || !String(descripcion ?? '').trim() || !datos.fechaHora) {
+      res.status(400).json({ mensaje: 'El tipo, el título, la descripción y la fecha y hora son obligatorios' });
       return;
     }
 
-    if (!titulo || !tipoDelito || !descripcion) {
-      res.status(400).json({ mensaje: 'Los campos título, tipoDelito y descripción son obligatorios' });
+    const fechaHora = leerFecha(datos.fechaHora);
+    const latitud = leerCoordenada(datos.latitud);
+    const longitud = leerCoordenada(datos.longitud);
+    const invalido = errorDeFecha(fechaHora) ?? errorDeUbicacion(latitud, longitud);
+    if (invalido) {
+      res.status(400).json({ mensaje: invalido });
       return;
     }
 
-    // Extrae el usuario desde el JWT (req.usuario) o fallback a req.body si aplica
-    const usuarioId = req.usuario?.id || req.body.registradoPor || null;
-    const codigoFinal = codigo || (await generarCodigoIncidencia());
-    const fechaActual = fechaHora ? new Date(fechaHora) : new Date();
-
-    const nuevaIncidencia = new Incidencia({
-      codigo: codigoFinal,
+    const usuarioId = new Types.ObjectId(req.usuario!.id);
+    const incidencia = new Incidencia({
       titulo,
       tipoDelito,
       descripcion,
       prioridad,
       estado,
-      fechaHora: fechaActual,
-      direccion,
-      referencia,
-      sector: sector || null,
-      comisaria: comisaria || null,
+      fechaHora: fechaHora!,
+      direccion: datos.direccion,
+      referencia: datos.referencia,
+      sector: datos.sector || null,
+      comisaria: datos.comisaria || null,
       registradoPor: usuarioId,
-      asignadoA: asignadoA || null,
-      evidencias,
       historialEstados: [
-        {
-          estado,
-          fecha: fechaActual,
-          usuario: usuarioId,
-          comentario: 'Incidencia registrada en el sistema',
-        },
+        { estado, fecha: new Date(), usuario: usuarioId, comentario: 'Incidencia registrada en el sistema' },
       ],
-      ubicacion: {
-        type: 'Point',
-        coordinates: [Number(longitud), Number(latitud)],
-      },
+      ubicacion: { type: 'Point', coordinates: [longitud, latitud] },
+      codigo: await generarCodigoIncidencia(),
     });
 
-    await nuevaIncidencia.save();
-    res.status(201).json({ mensaje: 'Incidencia registrada correctamente', data: nuevaIncidencia });
+    // Se valida todo antes de subir archivos, para no dejar datos a medias
+    await incidencia.validate();
+    const minuto = new Date(Math.floor(fechaHora!.getTime() / 60000) * 60000);
+    const duplicada = await Incidencia.exists({
+      tipoDelito,
+      fechaHora: { $gte: minuto, $lt: new Date(minuto.getTime() + 60000) },
+      'ubicacion.coordinates': [longitud, latitud],
+    });
+    if (duplicada) {
+      res.status(409).json({ mensaje: MENSAJE_DUPLICADA });
+      return;
+    }
+
+    evidencias = await guardarEvidencias((req.files as Express.Multer.File[] | undefined) ?? []);
+    incidencia.set('evidencias', evidencias);
+
+    // Dos registros simultáneos pueden obtener el mismo correlativo: se reintenta con el siguiente
+    for (let intento = 1; ; intento++) {
+      try {
+        await incidencia.save();
+        break;
+      } catch (error) {
+        if (!esClaveDuplicada(error, 'codigo') || intento === 5) throw error;
+        incidencia.codigo = await generarCodigoIncidencia();
+      }
+    }
+
+    res.status(201).json({ mensaje: 'Incidencia registrada correctamente', data: incidencia });
   } catch (error) {
-    res.status(500).json({ mensaje: 'Error al registrar la incidencia', error });
+    await eliminarEvidencias(evidencias);
+    if (esClaveDuplicada(error, 'huella')) {
+      res.status(409).json({ mensaje: MENSAJE_DUPLICADA });
+      return;
+    }
+    responderError(res, error, 'Error al registrar la incidencia');
   }
 };
 
-// 2. Obtener incidencias con filtros y búsqueda (Listado / Mapa)
+// 2. Listado con filtros y búsqueda (consulta, mapa y reportes)
 export const obtenerIncidencias = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { tipoDelito, estado, sector, comisaria, desde, hasta, busqueda } = req.query;
-
-    const filtro: Record<string, any> = {};
-
-    if (tipoDelito) filtro.tipoDelito = tipoDelito;
-    if (estado) filtro.estado = estado;
-    if (sector) filtro.sector = sector;
-    if (comisaria) filtro.comisaria = comisaria;
-
-    if (desde || hasta) {
-      filtro.fechaHora = {};
-      if (desde) filtro.fechaHora.$gte = new Date(desde as string);
-      if (hasta) filtro.fechaHora.$lte = new Date(hasta as string);
-    }
-
-    if (busqueda) {
-      filtro.$or = [
-        { codigo: { $regex: busqueda, $options: 'i' } },
-        { titulo: { $regex: busqueda, $options: 'i' } },
-        { descripcion: { $regex: busqueda, $options: 'i' } },
-      ];
-    }
-
-    const incidencias = await Incidencia.find(filtro)
+    const incidencias = await Incidencia.find(construirFiltro(req.query))
       .populate('sector', 'nombre')
       .populate('comisaria', 'nombre')
       .populate('registradoPor', 'nombre apellido email')
@@ -116,21 +140,18 @@ export const obtenerIncidencias = async (req: Request, res: Response): Promise<v
 
     res.json({ total: incidencias.length, data: incidencias });
   } catch (error) {
-    res.status(500).json({ mensaje: 'Error al obtener las incidencias', error });
+    if (error instanceof FiltroInvalido) {
+      res.status(400).json({ mensaje: error.message });
+      return;
+    }
+    responderError(res, error, 'Error al obtener las incidencias');
   }
 };
 
-// 3. Obtener el detalle de una incidencia por ID
+// 3. Detalle de una incidencia, con su historial
 export const obtenerIncidenciaPorId = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { id } = req.params;
-
-    const incidencia = await Incidencia.findById(id)
-      .populate('sector')
-      .populate('comisaria')
-      .populate('registradoPor', 'nombre apellido email')
-      .populate('asignadoA', 'nombre apellido email')
-      .populate('historialEstados.usuario', 'nombre apellido');
+    const incidencia = await Incidencia.findById(req.params.id).populate(DETALLE);
 
     if (!incidencia) {
       res.status(404).json({ mensaje: 'Incidencia no encontrada' });
@@ -139,7 +160,7 @@ export const obtenerIncidenciaPorId = async (req: Request, res: Response): Promi
 
     res.json({ data: incidencia });
   } catch (error) {
-    res.status(500).json({ mensaje: 'Error al obtener el detalle de la incidencia', error });
+    responderError(res, error, 'Error al obtener el detalle de la incidencia');
   }
 };
 
@@ -148,7 +169,7 @@ export const obtenerCercanas = async (req: Request, res: Response): Promise<void
   try {
     const { lat, lng, radioMetros = 3000 } = req.query;
 
-    if (!lat || !lng) {
+    if (![lat, lng, radioMetros].every((v) => v !== '' && Number.isFinite(Number(v)))) {
       res.status(400).json({ mensaje: 'Coordenadas lat y lng requeridas' });
       return;
     }
@@ -166,73 +187,137 @@ export const obtenerCercanas = async (req: Request, res: Response): Promise<void
 
     res.json({ total: cercanas.length, radioMetros: Number(radioMetros), data: cercanas });
   } catch (error) {
-    res.status(500).json({ mensaje: 'Error al buscar incidencias cercanas', error });
+    responderError(res, error, 'Error al buscar incidencias cercanas');
   }
 };
 
-// 5. Cambiar el estado de la incidencia (y registrar entrada en el historial)
+// 5. Cambiar el estado de la incidencia (y registrar la entrada en el historial)
 export const cambiarEstado = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { id } = req.params;
-    const { estado, comentario } = req.body;
+    const { estado, comentario } = req.body ?? {};
 
     if (!estado) {
       res.status(400).json({ mensaje: 'El nuevo estado es obligatorio' });
       return;
     }
 
-    const incidencia = await Incidencia.findById(id);
+    const incidencia = await Incidencia.findById(req.params.id);
 
     if (!incidencia) {
       res.status(404).json({ mensaje: 'Incidencia no encontrada' });
       return;
     }
 
-    // Usuario autenticado extraído automáticamente desde el middleware JWT
-    const usuarioId = req.usuario?.id || req.body.usuarioId || null;
+    if (incidencia.estado === estado) {
+      res.status(400).json({ mensaje: 'La incidencia ya tiene ese estado' });
+      return;
+    }
 
     incidencia.estado = estado;
     incidencia.historialEstados.push({
       estado,
       fecha: new Date(),
-      usuario: usuarioId,
+      usuario: new Types.ObjectId(req.usuario!.id),
       comentario: comentario || `Estado cambiado a ${estado}`,
     });
 
     await incidencia.save();
+    await incidencia.populate(DETALLE);
 
     res.json({ mensaje: 'Estado actualizado correctamente', data: incidencia });
   } catch (error) {
-    res.status(500).json({ mensaje: 'Error al actualizar el estado', error });
+    responderError(res, error, 'Error al actualizar el estado');
   }
 };
 
-// 6. Editar una incidencia existente
+// 6. Editar una incidencia existente.
+// El código, el autor, las evidencias y el historial no se alteran; el estado tiene su propia ruta y permiso.
+const CAMPOS_EDITABLES = [
+  'titulo',
+  'tipoDelito',
+  'descripcion',
+  'prioridad',
+  'direccion',
+  'referencia',
+  'sector',
+  'comisaria',
+  'asignadoA',
+] as const;
+
 export const actualizarIncidencia = async (req: Request, res: Response): Promise<void> => {
   try {
-    const { id } = req.params;
-    const { latitud, longitud, ...datosActualizar } = req.body;
+    const datos = req.body ?? {};
+    const incidencia = await Incidencia.findById(req.params.id);
 
-    if (latitud !== undefined && longitud !== undefined) {
-      datosActualizar.ubicacion = {
-        type: 'Point',
-        coordinates: [Number(longitud), Number(latitud)],
-      };
-    }
-
-    const incidenciaActualizada = await Incidencia.findByIdAndUpdate(
-      id,
-      { $set: datosActualizar },
-      { new: true, runValidators: true }
-    );
-
-    if (!incidenciaActualizada) {
+    if (!incidencia) {
       res.status(404).json({ mensaje: 'Incidencia no encontrada' });
       return;
     }
 
-    res.json({ mensaje: 'Incidencia actualizada correctamente', data: incidenciaActualizada });
+    for (const campo of CAMPOS_EDITABLES) {
+      if (datos[campo] !== undefined) incidencia.set(campo, datos[campo]);
+    }
+
+    if (datos.fechaHora !== undefined) {
+      const fecha = leerFecha(datos.fechaHora);
+      if (fecha?.getTime() !== incidencia.fechaHora.getTime()) {
+        const invalida = errorDeFecha(fecha);
+        if (invalida) {
+          res.status(400).json({ mensaje: invalida });
+          return;
+        }
+        incidencia.fechaHora = fecha!;
+      }
+    }
+
+    if (datos.latitud !== undefined || datos.longitud !== undefined) {
+      const latitud = leerCoordenada(datos.latitud);
+      const longitud = leerCoordenada(datos.longitud);
+      const invalida = errorDeUbicacion(latitud, longitud);
+      if (invalida) {
+        res.status(400).json({ mensaje: invalida });
+        return;
+      }
+      incidencia.ubicacion = { type: 'Point', coordinates: [longitud, latitud] };
+    }
+
+    await incidencia.save();
+    await incidencia.populate(DETALLE);
+
+    res.json({ mensaje: 'Incidencia actualizada correctamente', data: incidencia });
   } catch (error) {
-    res.status(500).json({ mensaje: 'Error al actualizar la incidencia', error });
+    if (esClaveDuplicada(error, 'huella')) {
+      res.status(409).json({ mensaje: MENSAJE_DUPLICADA });
+      return;
+    }
+    responderError(res, error, 'Error al actualizar la incidencia');
+  }
+};
+
+// 7. Descargar una evidencia (requiere sesión, por eso no se sirve como archivo público)
+export const obtenerEvidencia = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const incidencia = await Incidencia.findOne({
+      _id: req.params.id,
+      'evidencias.archivo': req.params.archivo,
+    }).select('evidencias');
+    const evidencia = incidencia?.evidencias.find((e) => String(e.archivo) === req.params.archivo);
+
+    if (!evidencia) {
+      res.status(404).json({ mensaje: 'Evidencia no encontrada' });
+      return;
+    }
+
+    res.setHeader('Content-Type', evidencia.tipo);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    abrirEvidencia(evidencia.archivo)
+      .on('error', (error) => {
+        console.error('Error al leer la evidencia', error);
+        if (res.headersSent) res.destroy();
+        else res.status(500).json({ mensaje: 'Error al leer la evidencia' });
+      })
+      .pipe(res);
+  } catch (error) {
+    responderError(res, error, 'Error al obtener la evidencia');
   }
 };
