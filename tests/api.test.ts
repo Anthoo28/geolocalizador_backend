@@ -53,9 +53,9 @@ const incidencia = (cambios = {}) => ({
   comisaria,
   ...cambios,
 });
-const archivos = (n: number, contenido: Buffer | string = PNG) => {
+const archivos = (n: number, contenido: Buffer | string = PNG, nombre = 'foto') => {
   const datos = new FormData();
-  for (let i = 0; i < n; i++) datos.append('evidencias', new Blob([contenido], { type: 'image/png' }), `foto${i}.png`);
+  for (let i = 0; i < n; i++) datos.append('evidencias', new Blob([contenido], { type: 'image/png' }), `${nombre}${i}.png`);
   return datos;
 };
 const registrar = async (cambios = {}) => {
@@ -123,12 +123,46 @@ describe('requerimientos', { concurrency: true }, () => {
     assert.deepEqual(res.map((r) => r.status).sort(), [201, 409, 409]);
   });
 
+  test('RF-03: muchos registros distintos a la vez obtienen códigos únicos', async () => {
+    const nuevas = await Promise.all(Array.from({ length: 12 }, (_, i) => registrar({ fechaHora: haceMinutos(1000 + i) })));
+    assert.equal(new Set(nuevas.map((n) => n.codigo)).size, 12);
+  });
+
   test('RF-06 y RF-07: el cambio de estado queda en el historial', async () => {
     const { _id } = await registrar({ fechaHora: haceMinutos(60) });
     const res = await pedir('PATCH', `/incidencias/${_id}/estado`, operador, { estado: 'EN_ATENCION', comentario: 'Patrulla' });
     assert.equal(res.status, 200);
     assert.equal(res.json.data.historialEstados.at(-1).comentario, 'Patrulla');
     assert.equal((await pedir('PATCH', `/incidencias/${_id}/estado`, admin, { estado: 'CERRADA' })).status, 403);
+  });
+
+  test('estados: empieza en Registrada, avanza en orden y al atenderse se bloquea', async () => {
+    const nueva = incidencia({ fechaHora: haceMinutos(210) });
+    assert.equal((await pedir('POST', '/incidencias', operador, { ...nueva, estado: 'ATENDIDA' })).status, 400);
+    const { _id, estado } = await registrar({ fechaHora: haceMinutos(210) });
+    assert.equal(estado, 'REGISTRADA');
+
+    const pasar = (destino: string) => pedir('PATCH', `/incidencias/${_id}/estado`, operador, { estado: destino });
+    const editar = () => pedir('PUT', `/incidencias/${_id}`, operador, { titulo: 'Editada' });
+    const evidencias = `/incidencias/${_id}/evidencias`;
+
+    for (const invalido of ['REGISTRADA', 'ATENDIDA', 'CERRADA', 'X']) assert.equal((await pasar(invalido)).status, 400, invalido);
+
+    // Un doble clic no registra el cambio dos veces
+    const dobles = await Promise.all([pasar('EN_ATENCION'), pasar('EN_ATENCION')]);
+    assert.equal(dobles.filter((r) => r.status === 200).length, 1);
+    assert.equal((await editar()).status, 200);
+    const archivo = (await pedir('POST', evidencias, operador, archivos(1))).json.data[0].archivo;
+
+    const atendida = await pasar('ATENDIDA');
+    assert.equal(atendida.json.data.historialEstados.length, 3);
+    for (const destino of ['ATENDIDA', 'CERRADA']) {
+      if (destino === 'CERRADA') assert.equal((await pasar(destino)).status, 200);
+      assert.equal((await editar()).status, 409);
+      assert.equal((await pedir('POST', evidencias, operador, archivos(1))).status, 409);
+      assert.equal((await pedir('DELETE', `${evidencias}/${archivo}`, operador)).status, 409);
+      assert.equal((await pasar('EN_ATENCION')).status, 400);
+    }
   });
 
   test('edición: fecha, ubicación, zona y responsable', async () => {
@@ -156,24 +190,23 @@ describe('requerimientos', { concurrency: true }, () => {
   test('evidencias: agregar, respetar el máximo y quitar', async () => {
     const { _id } = await registrar({ fechaHora: haceMinutos(120) });
     const ruta = `/incidencias/${_id}/evidencias`;
-    const bucket = () => mongoose.connection.db!.collection('evidencias.files').countDocuments();
-    const inicial = await bucket();
+    const bucket = () => mongoose.connection.db!.collection('evidencias.files').countDocuments({ filename: /^limite/ });
 
     assert.equal((await pedir('POST', ruta, operador, archivos(1, 'texto'))).status, 400);
-    const res = await pedir('POST', ruta, operador, archivos(3));
+    const res = await pedir('POST', ruta, operador, archivos(3, PNG, 'limite'));
     assert.equal(res.status, 201, res.json?.mensaje);
     assert.equal(res.json.data.length, 3);
 
     // Dos envíos a la vez no pueden superar el máximo de 5
-    const dobles = await Promise.all([archivos(2), archivos(2)].map((a) => pedir('POST', ruta, operador, a)));
+    const dobles = await Promise.all([archivos(2, PNG, 'limite'), archivos(2, PNG, 'limite')].map((a) => pedir('POST', ruta, operador, a)));
     assert.deepEqual(dobles.map((r) => r.status).sort(), [201, 400]);
-    assert.equal(await bucket(), inicial + 5);
+    assert.equal(await bucket(), 5);
 
     const id = res.json.data[0].archivo;
     assert.equal((await pedir('DELETE', `${ruta}/${id}`, admin)).status, 403);
     assert.equal((await pedir('DELETE', `${ruta}/${id}`, operador)).status, 200);
     assert.equal((await pedir('DELETE', `${ruta}/${id}`, operador)).status, 404);
-    assert.equal(await bucket(), inicial + 4);
+    assert.equal(await bucket(), 4);
   });
 
   test('RF-10 y RF-11: dashboard y reportes usan los mismos filtros', async () => {

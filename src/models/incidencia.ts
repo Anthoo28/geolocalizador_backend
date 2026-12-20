@@ -24,6 +24,13 @@ export type TipoDelito = typeof TIPOS_DELITO[number];
 export type EstadoIncidencia = typeof ESTADOS_INCIDENCIA[number];
 export type Prioridad = typeof PRIORIDADES[number];
 
+// Los estados avanzan en este orden, sin saltos ni retrocesos
+export const siguienteEstado = (estado: EstadoIncidencia): EstadoIncidencia | undefined =>
+  ESTADOS_INCIDENCIA[ESTADOS_INCIDENCIA.indexOf(estado) + 1];
+
+// Una vez atendida o cerrada, los datos de la incidencia ya no se modifican
+export const ESTADOS_EDITABLES: EstadoIncidencia[] = ['REGISTRADA', 'EN_ATENCION'];
+
 export interface IHistorialEstado {
   estado: EstadoIncidencia;
   fecha: Date;

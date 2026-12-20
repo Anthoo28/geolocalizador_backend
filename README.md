@@ -46,6 +46,7 @@ Filtros del listado, reportes y dashboard: `tipoDelito`, `estado`, `sector`, `co
 
 - Permisos: los iniciales están en `src/config/permisos.ts`; el administrador los cambia desde la aplicación y se guardan en la colección `roles`.
 - Registro: la fecha no puede ser futura, la ubicación debe estar en el Cercado de Ica y no se admiten duplicados (mismo tipo, minuto y ubicación).
+- Estados: toda incidencia empieza en Registrada y avanza en orden (En atención, Atendida, Cerrada). Desde Atendida sus datos y evidencias ya no se modifican.
 - Evidencias: hasta 5 archivos JPG, PNG, WEBP o PDF de 5 MB, guardados en MongoDB (GridFS).
 - Acceso: tras 10 intentos fallidos con el mismo correo se bloquea el acceso 15 minutos. Cambiar una contraseña cierra las demás sesiones de ese usuario.
 - Fechas: una hora sin zona se interpreta como hora de Perú (UTC-5).

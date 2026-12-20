@@ -4,7 +4,7 @@ import { dentroDelCercado } from '../helpers/cobertura.js';
 import { leerFecha } from '../helpers/fechas.js';
 import { construirFiltro, FiltroInvalido } from '../helpers/filtro-incidencias.js';
 import { responderError } from '../helpers/responder-error.js';
-import Incidencia, { type IEvidencia } from '../models/incidencia.js';
+import Incidencia, { ESTADOS_EDITABLES, siguienteEstado, type IEvidencia } from '../models/incidencia.js';
 import Usuario from '../models/usuario.js';
 import { abrirEvidencia, eliminarEvidencias, guardarEvidencias, MAXIMO_ARCHIVOS } from '../services/evidencias.js';
 
@@ -12,8 +12,18 @@ const TOLERANCIA_RELOJ_MS = 60 * 1000;
 const MENSAJE_DUPLICADA =
   'Ya existe una incidencia del mismo tipo, en la misma fecha, hora y ubicación';
 
+const MENSAJE_NO_EDITABLE = 'La incidencia ya fue atendida o cerrada: sus datos no se pueden modificar';
+
 const esClaveDuplicada = (error: any, campo: string): boolean =>
   error?.code === 11000 && !!error.keyPattern?.[campo];
+
+const MAXIMO_INTENTOS_CODIGO = 50;
+
+// INC-2026-00009 -> INC-2026-00010
+const codigoSiguiente = (codigo: string): string => {
+  const corte = codigo.lastIndexOf('-') + 1;
+  return codigo.slice(0, corte) + String(Number(codigo.slice(corte)) + 1).padStart(5, '0');
+};
 
 // Código correlativo por año (ej: INC-2026-00001)
 const generarCodigoIncidencia = async (): Promise<string> => {
@@ -22,8 +32,7 @@ const generarCodigoIncidencia = async (): Promise<string> => {
     .sort({ codigo: -1 })
     .select('codigo')
     .lean();
-  const correlativo = ultima ? Number(ultima.codigo.slice(prefijo.length)) + 1 : 1;
-  return prefijo + String(correlativo).padStart(5, '0');
+  return codigoSiguiente(ultima?.codigo ?? `${prefijo}00000`);
 };
 
 // Devuelve el mensaje de error, o null si la fecha es válida
@@ -58,10 +67,16 @@ export const crearIncidencia = async (req: Request, res: Response): Promise<void
   let evidencias: IEvidencia[] = [];
   try {
     const datos = req.body ?? {};
-    const { titulo, tipoDelito, descripcion, prioridad, estado = 'REGISTRADA' } = datos;
+    const { titulo, tipoDelito, descripcion, prioridad } = datos;
+    const estado = 'REGISTRADA'; // Toda incidencia empieza en este estado
 
     if (!String(titulo ?? '').trim() || !tipoDelito || !String(descripcion ?? '').trim() || !datos.fechaHora) {
       res.status(400).json({ mensaje: 'El tipo, el título, la descripción y la fecha y hora son obligatorios' });
+      return;
+    }
+
+    if (datos.estado && datos.estado !== estado) {
+      res.status(400).json({ mensaje: 'Una incidencia nueva solo puede tener el estado Registrada' });
       return;
     }
 
@@ -110,14 +125,14 @@ export const crearIncidencia = async (req: Request, res: Response): Promise<void
     evidencias = await guardarEvidencias((req.files as Express.Multer.File[] | undefined) ?? []);
     incidencia.set('evidencias', evidencias);
 
-    // Dos registros simultáneos pueden obtener el mismo correlativo: se reintenta con el siguiente
+    // Varios registros simultáneos pueden obtener el mismo correlativo: cada uno prueba el siguiente
     for (let intento = 1; ; intento++) {
       try {
         await incidencia.save();
         break;
       } catch (error) {
-        if (!esClaveDuplicada(error, 'codigo') || intento === 5) throw error;
-        incidencia.codigo = await generarCodigoIncidencia();
+        if (!esClaveDuplicada(error, 'codigo') || intento === MAXIMO_INTENTOS_CODIGO) throw error;
+        incidencia.codigo = codigoSiguiente(incidencia.codigo);
       }
     }
 
@@ -205,28 +220,41 @@ export const cambiarEstado = async (req: Request, res: Response): Promise<void> 
       return;
     }
 
-    const incidencia = await Incidencia.findById(req.params.id);
+    const actual = await Incidencia.findById(req.params.id).select('estado');
 
-    if (!incidencia) {
+    if (!actual) {
       res.status(404).json({ mensaje: 'Incidencia no encontrada' });
       return;
     }
 
-    if (incidencia.estado === estado) {
-      res.status(400).json({ mensaje: 'La incidencia ya tiene ese estado' });
+    if (siguienteEstado(actual.estado) !== estado) {
+      res.status(400).json({
+        mensaje: 'Cambio de estado no permitido. El orden es: Registrada, En atención, Atendida y Cerrada',
+      });
       return;
     }
 
-    incidencia.estado = estado;
-    incidencia.historialEstados.push({
-      estado,
-      fecha: new Date(),
-      usuario: new Types.ObjectId(req.usuario!.id),
-      comentario: comentario || `Estado cambiado a ${estado}`,
-    });
+    // Exigir el estado leído evita registrar dos veces el mismo cambio
+    const incidencia = await Incidencia.findOneAndUpdate(
+      { _id: actual._id, estado: actual.estado },
+      {
+        $set: { estado },
+        $push: {
+          historialEstados: {
+            estado,
+            fecha: new Date(),
+            usuario: new Types.ObjectId(req.usuario!.id),
+            comentario: String(comentario ?? '').trim(),
+          },
+        },
+      },
+      { returnDocument: 'after' }
+    ).populate(DETALLE);
 
-    await incidencia.save();
-    await incidencia.populate(DETALLE);
+    if (!incidencia) {
+      res.status(409).json({ mensaje: 'Otro usuario acaba de cambiar el estado. Vuelve a abrir la incidencia' });
+      return;
+    }
 
     res.json({ mensaje: 'Estado actualizado correctamente', data: incidencia });
   } catch (error) {
@@ -254,6 +282,11 @@ export const actualizarIncidencia = async (req: Request, res: Response): Promise
 
     if (!incidencia) {
       res.status(404).json({ mensaje: 'Incidencia no encontrada' });
+      return;
+    }
+
+    if (!ESTADOS_EDITABLES.includes(incidencia.estado)) {
+      res.status(409).json({ mensaje: MENSAJE_NO_EDITABLE });
       return;
     }
 
@@ -356,8 +389,13 @@ export const agregarEvidencias = async (req: Request, res: Response): Promise<vo
       return;
     }
 
-    if (!(await Incidencia.exists({ _id: req.params.id }))) {
+    const incidencia = await Incidencia.findById(req.params.id).select('estado');
+    if (!incidencia) {
       res.status(404).json({ mensaje: 'Incidencia no encontrada' });
+      return;
+    }
+    if (!ESTADOS_EDITABLES.includes(incidencia.estado)) {
+      res.status(409).json({ mensaje: MENSAJE_NO_EDITABLE });
       return;
     }
 
@@ -390,6 +428,12 @@ export const agregarEvidencias = async (req: Request, res: Response): Promise<vo
 export const quitarEvidencia = async (req: Request, res: Response): Promise<void> => {
   try {
     const { id, archivo } = req.params;
+    const incidencia = await Incidencia.findById(id).select('estado');
+    if (incidencia && !ESTADOS_EDITABLES.includes(incidencia.estado)) {
+      res.status(409).json({ mensaje: MENSAJE_NO_EDITABLE });
+      return;
+    }
+
     const anterior = await Incidencia.findOneAndUpdate(
       { _id: id, 'evidencias.archivo': archivo },
       { $pull: { evidencias: { archivo } } },
